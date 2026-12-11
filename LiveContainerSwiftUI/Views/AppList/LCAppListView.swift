@@ -690,6 +690,28 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         extract(path, destination, progress)
     }
     
+    /// Removes an item even if extraction left read-only folders or immutable flags inside it. Never throws.
+    nonisolated static func forceRemoveItem(at url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        if (try? fm.removeItem(at: url)) != nil { return }
+        // Unlock each folder as soon as it is listed, so the walk can still go inside it
+        func unlock(_ path: String) {
+            _ = lchflags(path, 0)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                _ = chmod(path, 0o755)
+            }
+        }
+        unlock(url.path)
+        if let enumerator = fm.enumerator(atPath: url.path) {
+            while let sub = enumerator.nextObject() as? String {
+                unlock(url.appendingPathComponent(sub).path)
+            }
+        }
+        try? fm.removeItem(at: url)
+    }
+
     func installIpaFile(_ url:URL) async throws {
         let fm = FileManager()
         
@@ -702,13 +724,17 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }
         let decompressProgress = Progress.discreteProgress(totalUnitCount: 100)
         installProgress.addChild(decompressProgress, withPendingUnitCount: 80)
-        let payloadPath = fm.temporaryDirectory.appendingPathComponent("Payload")
-        if fm.fileExists(atPath: payloadPath.path) {
-            try fm.removeItem(at: payloadPath)
-        }
-        
+        // Older versions extracted straight into tmp/Payload and left it behind. Extraction keeps the
+        // archive's permissions and flags, so that leftover can be undeletable and block every install.
+        // Clean it up best-effort, and extract each install into its own folder instead.
+        Self.forceRemoveItem(at: fm.temporaryDirectory.appendingPathComponent("Payload"))
+        let extractRoot = fm.temporaryDirectory.appendingPathComponent("IPAInstall-\(UUID().uuidString)")
+        try fm.createDirectory(at: extractRoot, withIntermediateDirectories: true)
+        defer { Self.forceRemoveItem(at: extractRoot) }
+        let payloadPath = extractRoot.appendingPathComponent("Payload")
+
         // decompress
-        guard await decompress(url.path, fm.temporaryDirectory.path, decompressProgress) == 0 else {
+        guard await decompress(url.path, extractRoot.path, decompressProgress) == 0 else {
             throw "lc.appList.urlFileIsNotIpaError".loc
         }
 
@@ -771,7 +797,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             guard let installOptionChosen = await installReplaceAlert.open() else {
                 // user cancelled
                 self.installprogressVisible = false
-                try fm.removeItem(at: payloadPath)
                 return
             }
             
